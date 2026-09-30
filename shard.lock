@@ -6,7 +6,7 @@ shards:
 
   kubernetes:
     git: https://github.com/matchlighter/crystal-kubernetes.git
-    version: 0.1.0+git.commit.772758881a3635c1f0ce045d749d09bc74123e0d
+    version: 0.1.0+git.commit.fec898b5f99fff710079693c27ce12ea7428f186
 
   netmask:
     git: https://github.com/plambert/netmask.cr.git
