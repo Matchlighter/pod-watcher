@@ -3,7 +3,6 @@ require "json"
 require "log"
 require "mutex"
 require "kubernetes"
-require "netmask"
 
 # Pod Watcher Microservice
 # Watches Kubernetes pods and maintains a mapping of Pod IPs to metadata.
@@ -18,7 +17,6 @@ class PodWatcher
 
   def initialize
     @k8s = Kubernetes::Client.new
-    @cluster_cidr = Netmask.new(ENV.fetch("CLUSTER_CIDR", "10.42.0.0/16"))
     Log.info { "Loaded Kubernetes configuration" }
   end
 
@@ -31,8 +29,10 @@ class PodWatcher
         pod = watch.object
 
         pod_ip = pod.status["podIP"]?.try(&.as_s)
+        Log.debug { "#{watch.type} #{pod.metadata.namespace}/#{pod.metadata.name} podIP=#{pod_ip}" }
         next unless pod_ip
-        next unless @cluster_cidr.matches?(pod_ip)
+        # hostNetwork pods share the node's IP; skip them
+        next if pod_ip == pod.status["hostIP"]?.try(&.as_s)
 
         @mutex.synchronize do
           case watch
