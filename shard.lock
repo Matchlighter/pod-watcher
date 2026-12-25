@@ -6,4 +6,4 @@ shards:
 
   kubernetes:
     git: https://github.com/matchlighter/crystal-kubernetes.git
-    version: 0.1.0+git.commit.fec898b5f99fff710079693c27ce12ea7428f186
+    version: 0.1.0+git.commit.a4987e914b7c39004bbeed82d9570d5a59b2384d

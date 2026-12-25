@@ -11,6 +11,7 @@ RUN shards install --production
 
 # Copy source code
 COPY main.cr .
+COPY src ./src
 
 # Build the application (statically linked)
 RUN crystal build --release --static --no-debug main.cr -o pod-watcher

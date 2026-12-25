@@ -67,7 +67,7 @@ curl "http://pod-watcher:8080/pods?namespace=kube-system"
 ```
 
 ### GET /health
-Health check endpoint.
+Health check endpoint. Returns 503 if syncing with the K8s API has hung (API errors alone don't fail it).
 
 ### GET /ready
 Readiness check endpoint.

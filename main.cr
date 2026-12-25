@@ -1,8 +1,8 @@
 require "http/server"
 require "json"
 require "log"
-require "mutex"
 require "kubernetes"
+require "./src/pod_map"
 
 # Pod Watcher Microservice
 # Watches Kubernetes pods and maintains a mapping of Pod IPs to metadata.
@@ -11,71 +11,66 @@ require "kubernetes"
 Log.setup_from_env
 
 class PodWatcher
-  @pod_map = Hash(String, Kubernetes::Pod::Metadata).new
-  @mutex = Mutex.new
+  RECONCILE_INTERVAL = 30.seconds
+  # A reconcile attempt taking longer than this is hung, not just failing
+  STALL_THRESHOLD = 3.minutes
+
+  getter pods = PodMap.new
   @k8s : Kubernetes::Client
+  @last_attempt : Time::Span = Time.monotonic
 
   def initialize
     @k8s = Kubernetes::Client.new
     Log.info { "Loaded Kubernetes configuration" }
   end
 
-  def watch_pods
+  def start
     Log.info { "Starting pod watcher..." }
+    spawn { watch_loop }
+    spawn { reconcile_loop }
+  end
 
-    spawn do
-      # Watch all pods - watch_pods takes a block with Kubernetes::Watch
+  # Whether the reconcile loop is still making progress. API errors don't count
+  # as a stall: restarting would only discard a map that's still useful.
+  def alive? : Bool
+    Time.monotonic - @last_attempt < STALL_THRESHOLD
+  end
+
+  private def watch_loop
+    loop do
       @k8s.watch_pods do |watch|
         pod = watch.object
+        Log.debug { "#{watch.type} #{pod.metadata.namespace}/#{pod.metadata.name} podIP=#{pod.status["podIP"]?}" }
 
-        pod_ip = pod.status["podIP"]?.try(&.as_s)
-        Log.debug { "#{watch.type} #{pod.metadata.namespace}/#{pod.metadata.name} podIP=#{pod_ip}" }
-        next unless pod_ip
-        # hostNetwork pods share the node's IP; skip them
-        next if pod_ip == pod.status["hostIP"]?.try(&.as_s)
-
-        @mutex.synchronize do
-          case watch
-          when .added?, .modified?
-            @pod_map[pod_ip] = pod.metadata
-            Log.info { "Updated pod map for IP #{pod_ip}: #{pod.metadata.namespace}/#{pod.metadata.name}" }
-          when .deleted?
-            if @pod_map.has_key?(pod_ip)
-              @pod_map.delete(pod_ip)
-              Log.info { "Removed pod from map: IP #{pod_ip}" }
-            end
-          end
+        case watch
+        when .added?, .modified? then @pods.apply(pod)
+        when .deleted?           then @pods.remove(pod)
         end
       end
+    rescue ex
+      Log.error(exception: ex) { "Pod watch failed; restarting" }
+    ensure
+      sleep 1.second
     end
   end
 
-  def get_pod_by_ip(ip : String) : Kubernetes::Pod::Metadata?
-    @mutex.synchronize do
-      @pod_map[ip]?
-    end
-  end
-
-  def get_all_pods(namespace : String? = nil) : Hash(String, Kubernetes::Pod::Metadata)
-    @mutex.synchronize do
-      if ns = namespace
-        @pod_map.select { |_, metadata| metadata.namespace == ns }
-      else
-        @pod_map.dup
-      end
-    end
-  end
-
-  def pod_count : Int32
-    @mutex.synchronize do
-      @pod_map.size
+  # Backstop for anything the watch misses
+  private def reconcile_loop
+    loop do
+      corrected = @pods.reconcile { @k8s.pods(namespace: nil) }
+      Log.info { "Reconcile corrected #{corrected} entries (#{@pods.size} pods)" } if corrected > 0
+    rescue ex
+      Log.error(exception: ex) { "Reconcile failed; keeping current map" }
+    ensure
+      @last_attempt = Time.monotonic
+      sleep RECONCILE_INTERVAL
     end
   end
 end
 
 # Create global pod watcher instance
 pod_watcher = PodWatcher.new
-pod_watcher.watch_pods
+pod_watcher.start
 
 # HTTP Server
 port = ENV.fetch("PORT", "8080").to_i
@@ -85,13 +80,14 @@ server = HTTP::Server.new do |context|
   case {context.request.method, context.request.path}
   when {"GET", "/health"}
     context.response.content_type = "application/json"
-    context.response.status_code = 200
-    context.response.print({"status" => "healthy", "pod_count" => pod_watcher.pod_count}.to_json)
+    alive = pod_watcher.alive?
+    context.response.status_code = alive ? 200 : 503
+    context.response.print({"status" => alive ? "healthy" : "stalled", "pod_count" => pod_watcher.pods.size}.to_json)
   when {"GET", "/ready"}
     context.response.content_type = "application/json"
-    if pod_watcher.pod_count > 0
+    if pod_watcher.pods.size > 0
       context.response.status_code = 200
-      context.response.print({"status" => "ready", "pod_count" => pod_watcher.pod_count}.to_json)
+      context.response.print({"status" => "ready", "pod_count" => pod_watcher.pods.size}.to_json)
     else
       context.response.status_code = 503
       context.response.print({"status" => "not ready", "pod_count" => 0}.to_json)
@@ -103,7 +99,7 @@ server = HTTP::Server.new do |context|
       context.response.content_type = "application/json"
       context.response.status_code = 400
       context.response.print({"error" => "IP parameter is required"}.to_json)
-    elsif metadata = pod_watcher.get_pod_by_ip(ip)
+    elsif metadata = pod_watcher.pods[ip]?
       context.response.content_type = "application/json"
       context.response.status_code = 200
       context.response.print(metadata.to_json)
@@ -114,7 +110,7 @@ server = HTTP::Server.new do |context|
     end
   when {"GET", "/pods"}
     namespace = context.request.query_params["namespace"]?
-    pods = pod_watcher.get_all_pods(namespace)
+    pods = pod_watcher.pods.to_h(namespace)
 
     context.response.content_type = "application/json"
     context.response.status_code = 200
